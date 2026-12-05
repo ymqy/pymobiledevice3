@@ -67,6 +67,7 @@ from pymobiledevice3.remote.core_device.pasteboard_service import (
     read_pasteboard,
 )
 from pymobiledevice3.remote.remote_service_discovery import RemoteServiceDiscoveryService
+from pymobiledevice3.services.notification_proxy import RemoteNotificationProxyService
 from pymobiledevice3.services.power_assertion import PowerAssertionService
 from pymobiledevice3.tunneld.api import get_tunneld_device_by_udid
 
@@ -879,6 +880,31 @@ class ScreenStreamServer:
         self._reconnect_task: Optional[asyncio.Task[None]] = None
         self._reconnect_poll_interval = 2.0
 
+        # Lock-screen state & 72-hour continuous lock timer tracking
+        self._is_locked: bool = False
+        self._is_screen_blanked: bool = False
+        self._locked_since: Optional[float] = None
+        self._last_unlocked_at: float = time.time()
+        self._lock_monitor_task: Optional[asyncio.Task[None]] = None
+        with contextlib.suppress(Exception):
+            if self._LOCK_STATE_PATH.exists():
+                saved = json.loads(self._LOCK_STATE_PATH.read_text())
+                self._is_locked = bool(saved.get("locked", False))
+                self._is_screen_blanked = not bool(saved.get("screen_on", True))
+                if self._is_locked and isinstance(saved.get("locked_since"), (int, float)):
+                    self._locked_since = float(saved["locked_since"])
+                if isinstance(saved.get("last_unlocked_at"), (int, float)):
+                    self._last_unlocked_at = float(saved["last_unlocked_at"])
+
+        # Stealth / DVT-only mode (stops DisplayService so the iOS blue screen-sharing
+        # pill disappears and UIScreen.isCaptured is false, while keeping DVT live
+        # frames + dtuhidd touch/keyboard/button controls active on the web page).
+        self._stealth_mode: bool = False
+        self._dvt_stack: Optional[contextlib.AsyncExitStack] = None
+        self._dvt_screenshot: Any = None
+        self._dvt_lock = asyncio.Lock()
+        self._last_input_t: float = 0.0
+
     # ----- per-session UDP receiver -----------------------------------------
     async def _udp_recv_and_depacketize(self, transport: UdpMediaTransport) -> None:
         loop = asyncio.get_running_loop()
@@ -1620,18 +1646,7 @@ class ScreenStreamServer:
         async with self._stream_lock:
             if self._active_service is not None and not self._stream_dirty and not force:
                 return
-            had_active_stream = self._active_service is not None
             await self._stop_active_stream()
-            if had_active_stream:
-                # The new device-side media stream re-publishes its
-                # IOHIDService surfaces under fresh IDs; backboardd
-                # re-matches the auth flags only for surfaces attached
-                # AFTER the new stream is up. Drop our HID handles so the
-                # next /touch or /button opens fresh ones against the new
-                # context. On a *cold* first start we skip this so the
-                # worker we just spawned in serve() isn't killed before it
-                # processes its first request.
-                await self._stop_hid()
             self._init_sequence = None
             self._codec_string = None
             self._vps_nal = self._sps_nal = self._pps_nal = None
@@ -1646,10 +1661,11 @@ class ScreenStreamServer:
                 while not q.empty():
                     with contextlib.suppress(asyncio.QueueEmpty):
                         q.get_nowait()
-                # Unconditionally restamp the needs_key clock: the new
-                # session gets a full watchdog window to deliver its
-                # opening IDR before another escalation can fire.
+                # Unconditionally restamp the needs_key clock and request a
+                # decoder reset (type=2) so the browser rebuilds its VideoDecoder
+                # cleanly for the new DisplayService session's opening IDR.
                 state.needs_key = True
+                state.reset_on_key = True
                 state.needs_key_since = asyncio.get_running_loop().time()
 
             svc = DisplayService(self._rsd)
@@ -1823,6 +1839,68 @@ class ScreenStreamServer:
         Kept so :meth:`serve` shutdown can call it unconditionally."""
         return None
 
+    async def _get_dvt_png(self) -> bytes:
+        """Capture a single PNG frame via DVT Screenshot (does not trigger iOS screen-sharing icon)."""
+        async with self._dvt_lock:
+            if self._dvt_screenshot is None:
+                from pymobiledevice3.services.dvt.instruments.dvt_provider import DvtProvider
+                from pymobiledevice3.services.dvt.instruments.screenshot import Screenshot
+
+                stack = contextlib.AsyncExitStack()
+                dvt = await stack.enter_async_context(DvtProvider(self._rsd))
+                self._dvt_screenshot = await stack.enter_async_context(Screenshot(dvt))
+                self._dvt_stack = stack
+            return await self._dvt_screenshot.get_screenshot()
+
+    async def _get_dvt_jpeg(self) -> bytes:
+        """Capture a DVT frame and encode as JPEG in a worker thread for fast web canvas rendering."""
+        import io
+        from PIL import Image
+
+        png_bytes = await self._get_dvt_png()
+
+        def _encode_jpg(raw: bytes) -> bytes:
+            im = Image.open(io.BytesIO(raw)).convert("RGB")
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=78)
+            return buf.getvalue()
+
+        return await asyncio.to_thread(_encode_jpg, png_bytes)
+
+    async def set_stealth_mode(self, stealth: bool) -> dict[str, Any]:
+        """Toggle between 60fps DisplayService stream (stealth=False) and DVT Stealth Mode (stealth=True).
+
+        When stealth=True, DisplayService is stopped via stop_all_streams() so the blue
+        iOS screen-sharing status bar icon disappears and banking apps do not detect screen
+        capture, while dtuhidd touch/keyboard/button controls remain authenticated and the
+        web viewer seamlessly switches to DVT live frames (/dvt-frame.jpg).
+        """
+        if stealth:
+            # Ensure touch/button HID is initialized (do NOT eagerly attach virtual keyboard,
+            # otherwise iOS suppresses the native on-screen touch keyboard!).
+            with contextlib.suppress(Exception):
+                await self._ensure_hid()
+            self._stealth_mode = True
+            async with self._stream_lock:
+                await self._stop_active_stream()
+            async with self._audio_lock:
+                await self._stop_audio_stream()
+            with contextlib.suppress(Exception):
+                await DisplayService.stop_all_streams(self._rsd)
+            logger.info("switched to stealth mode (DisplayService stopped, sharing indicator cleared)")
+        else:
+            self._stealth_mode = False
+            try:
+                await asyncio.wait_for(self._ensure_fresh_stream(force=True), timeout=12.0)
+            except Exception:
+                logger.warning("set_stealth_mode(False): stream restart failed", exc_info=True)
+            logger.info("switched to 60fps video stream mode")
+        return {
+            "ok": True,
+            "stealth_mode": self._stealth_mode,
+            "stream_enabled": not self._stealth_mode,
+        }
+
     async def _ensure_hid(self) -> None:
         """Lazily open the HID services + worker on first input event."""
         async with self._hid_lock:
@@ -1878,6 +1956,8 @@ class ScreenStreamServer:
                         handler = self._handle_touch
                     elif path == "/button":
                         handler = self._handle_button
+                    elif path == "/unlock":
+                        handler = self._handle_unlock
                     else:
                         handler = self._handle_key
                     code, msg = await handler(body)
@@ -1936,6 +2016,26 @@ class ScreenStreamServer:
                 if self._kb_service_id is None:
                     assert self._uhs is not None
                     self._kb_service_id = await self._uhs.create_keyboard_service()
+                    # Send an initial empty report and brief settle delay so iOS
+                    # finishes attaching the virtual HID keyboard before the 1st key.
+                    with contextlib.suppress(Exception):
+                        await self._uhs.send_keyboard(self._kb_service_id, [])
+                    await asyncio.sleep(0.08)
+
+    async def _detach_keyboard(self) -> None:
+        """Close the UHS channel that registered the virtual keyboard so iOS
+        immediately restores the native on-screen software keyboard."""
+        async with self._hid_lock:
+            if self._kb_service_id is None:
+                return
+            if self._uhs is not None:
+                with contextlib.suppress(Exception):
+                    await self._uhs.close()
+                self._uhs = None
+            self._kb_service_id = None
+        if not self._stealth_mode:
+            with contextlib.suppress(Exception):
+                await self._ensure_hid()
 
     async def _handle_key(self, body: bytes) -> tuple[int, bytes]:
         """POST /key — JSON ``{usages: [int, int, ...]}``.
@@ -1950,9 +2050,109 @@ class ScreenStreamServer:
             usages = [int(u) for u in data.get("usages", [])]
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
             return 400, f"invalid key request: {exc}".encode()
+        if not usages and self._kb_service_id is None:
+            return 200, b"ok"
         await self._ensure_keyboard()
         assert self._uhs is not None and self._kb_service_id is not None
         await self._uhs.send_keyboard(self._kb_service_id, usages)
+        # Enforce a minimum hold/release duration on the server side so that
+        # queued fire-and-forget /key POSTs never collapse into a 0ms bounce
+        # when a preceding RPC took longer than the client-side sleep.
+        await asyncio.sleep(0.035 if usages else 0.025)
+        return 200, b"ok"
+
+    _DIGIT_HID_MAP = {
+        "1": 0x1E,
+        "2": 0x1F,
+        "3": 0x20,
+        "4": 0x21,
+        "5": 0x22,
+        "6": 0x23,
+        "7": 0x24,
+        "8": 0x25,
+        "9": 0x26,
+        "0": 0x27,
+    }
+
+    async def _handle_unlock(self, body: bytes) -> tuple[int, bytes]:
+        """POST /unlock — JSON ``{passcode: "123456"}``.
+
+        Executes the full wake + swipe-up + 6-digit passcode entry sequence
+        atomically inside the server's HID worker so client-side network or
+        queue timing can never drop the 1st digit.
+        """
+        try:
+            data = json.loads(body) if body else {}
+            passcode = str(data.get("passcode") or "").strip()
+        except Exception as exc:
+            return 400, f"invalid unlock request: {exc}".encode()
+        cfg_path = Path.home() / ".config" / "ios-driver" / "config.json"
+        if passcode:
+            with contextlib.suppress(Exception):
+                cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
+                cfg["passcode"] = passcode
+                cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2))
+                cfg_path.chmod(0o600)
+        else:
+            with contextlib.suppress(Exception):
+                import os as _os
+                passcode = _os.environ.get("IOS_PASSCODE", "").strip()
+                if not passcode and cfg_path.exists():
+                    passcode = str(json.loads(cfg_path.read_text()).get("passcode") or "").strip()
+        await self._ensure_hid()
+        assert self._indigo is not None
+
+        was_blanked = self._is_screen_blanked
+        usage_page, usage_code, hold_seconds = _NAMED_BUTTONS["home"]
+        await self._indigo.send_button(usage_page, usage_code, HID_BUTTON_STATE_DOWN)
+        await asyncio.sleep(hold_seconds)
+        await self._indigo.send_button(usage_page, usage_code, HID_BUTTON_STATE_UP)
+        if not self._is_locked:
+            return 200, b"ok"
+        await asyncio.sleep(0.50 if was_blanked else 0.35)
+        await self._ensure_keyboard()
+        assert self._uhs is not None and self._kb_service_id is not None
+
+        x = 32768
+        y_start, y_end, steps = 58000, 14000, 12
+        await self._uhs.send_touchscreen(
+            TOUCHSCREEN_STATE_CONTACT, x, y_start, service_id=DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
+        )
+        for i in range(1, steps + 1):
+            await asyncio.sleep(0.02)
+            y = round(y_start + (y_end - y_start) * (i / steps))
+            await self._uhs.send_touchscreen(
+                TOUCHSCREEN_STATE_CONTACT, x, y, service_id=DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
+            )
+        await self._uhs.send_touchscreen(
+            TOUCHSCREEN_STATE_RELEASE, x, y_end, service_id=DIGITIZER_SURFACE_MAIN_TOUCHSCREEN
+        )
+
+        # Send 6x Backspace (0x2A):
+        # 1) If Face ID is scanning after swipe-up, the 1st Backspace immediately
+        #    dismisses Face ID and opens the "Enter Passcode" circles without
+        #    consuming the 1st digit of the passcode.
+        # 2) If partial dots (e.g. 5 filled dots ●●●●●○) were left over from a
+        #    prior attempt, Backspace clears all of them back to ○○○○○○.
+        await asyncio.sleep(0.35)
+        for _ in range(6):
+            await self._uhs.send_keyboard(self._kb_service_id, [0x2A])
+            await asyncio.sleep(0.03)
+            await self._uhs.send_keyboard(self._kb_service_id, [])
+            await asyncio.sleep(0.03)
+
+        if passcode:
+            await asyncio.sleep(0.45)
+            for ch in passcode:
+                u = self._DIGIT_HID_MAP.get(ch)
+                if u is None:
+                    continue
+                await self._uhs.send_keyboard(self._kb_service_id, [u])
+                await asyncio.sleep(0.06)
+                await self._uhs.send_keyboard(self._kb_service_id, [])
+                await asyncio.sleep(0.06)
+        await self._detach_keyboard()
         return 200, b"ok"
 
     async def _handle_button(self, body: bytes) -> tuple[int, bytes]:
@@ -2025,6 +2225,8 @@ class ScreenStreamServer:
         writer.write(
             b"HTTP/1.1 200 OK\r\n"
             b"Content-Type: " + content_type + b"\r\n"
+            b"Cache-Control: no-store, no-cache, must-revalidate\r\n"
+            b"Pragma: no-cache\r\n"
             b"Content-Length: " + str(len(body)).encode() + b"\r\n"
             b"Connection: close\r\n\r\n" + body
         )
@@ -2164,9 +2366,10 @@ class ScreenStreamServer:
             # the server must still route "/?compensate=0" to the index page.
             path = target.split("?", 1)[0]
 
-            if method == "POST" and path in ("/touch", "/button", "/key"):
+            if method == "POST" and path in ("/touch", "/button", "/key", "/unlock"):
                 body = await self._read_body(reader, headers)
                 logger.debug("enqueue %s body=%r conn=%s", path, body[:80], headers.get("connection", "?"))
+                self._last_input_t = asyncio.get_running_loop().time()
                 # Fire-and-forget: drop into the queue and answer 200 NOW.
                 # The single HID worker will dispatch in order without
                 # blocking the HTTP-server loop or starving the stream
@@ -2185,16 +2388,100 @@ class ScreenStreamServer:
                     writer.close()
                     return
                 continue
+            if method == "GET" and path == "/lock-status":
+                hdr_passcode = (headers.get("x-passcode") or "").strip()
+                if hdr_passcode:
+                    with contextlib.suppress(Exception):
+                        cfg_path = Path.home() / ".config" / "ios-driver" / "config.json"
+                        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                        cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
+                        if cfg.get("passcode") != hdr_passcode:
+                            cfg["passcode"] = hdr_passcode
+                            cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2))
+                            cfg_path.chmod(0o600)
+                now_ts = time.time()
+                locked_sec = round(now_ts - self._locked_since) if (self._is_locked and self._locked_since) else 0
+                payload_bytes = json.dumps({
+                    "locked": self._is_locked,
+                    "screen_on": not self._is_screen_blanked,
+                    "locked_seconds": locked_sec,
+                    "locked_since": self._locked_since,
+                    "last_unlocked_at": self._last_unlocked_at,
+                    "max_lock_seconds": 72 * 3600,
+                    "stealth_mode": self._stealth_mode,
+                    "stream_enabled": not self._stealth_mode,
+                }).encode()
+                keep_alive = headers.get("connection", "").lower() != "close"
+                conn_hdr = b"keep-alive" if keep_alive else b"close"
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Cache-Control: no-store\r\n"
+                    b"Content-Length: " + str(len(payload_bytes)).encode() + b"\r\n"
+                    b"Connection: " + conn_hdr + b"\r\n\r\n" + payload_bytes
+                )
+                await writer.drain()
+                if not keep_alive:
+                    writer.close()
+                    return
+                continue
+            if method == "GET" and path == "/dvt-frame.jpg":
+                try:
+                    jpg_bytes = await self._get_dvt_jpeg()
+                    keep_alive = headers.get("connection", "").lower() != "close"
+                    conn_hdr = b"keep-alive" if keep_alive else b"close"
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        b"Cache-Control: no-store\r\n"
+                        b"Content-Length: " + str(len(jpg_bytes)).encode() + b"\r\n"
+                        b"Connection: " + conn_hdr + b"\r\n\r\n" + jpg_bytes
+                    )
+                    await writer.drain()
+                    if not keep_alive:
+                        writer.close()
+                        return
+                    continue
+                except Exception as exc:
+                    err = f"dvt frame error: {exc}".encode()
+                    _respond(writer, b"503 Service Unavailable", err, b"text/plain")
+                    await writer.drain()
+                    writer.close()
+                    return
+            if path == "/stream-mode":
+                if method == "POST":
+                    body = await self._read_body(reader, headers)
+                    try:
+                        req_data = json.loads(body) if body else {}
+                    except Exception:
+                        req_data = {}
+                    if "stealth" in req_data:
+                        target_stealth = bool(req_data["stealth"])
+                    elif "enabled" in req_data:
+                        target_stealth = not bool(req_data["enabled"])
+                    else:
+                        target_stealth = not self._stealth_mode
+                    res_data = await self.set_stealth_mode(target_stealth)
+                else:
+                    res_data = {
+                        "ok": True,
+                        "stealth_mode": self._stealth_mode,
+                        "stream_enabled": not self._stealth_mode,
+                    }
+                _respond(writer, b"200 OK", json.dumps(res_data).encode(), b"application/json", no_store=True)
+                await writer.drain()
+                writer.close()
+                return
             # Anything else falls through to the single-shot handlers below.
             break
 
         if path in ("/", "/index.html"):
-            self._send_static(writer, VIEWER_HTML, b"text/html; charset=utf-8")
+            self._send_static(writer, (_VIEWER_DIR / "viewer.html").read_bytes(), b"text/html; charset=utf-8")
             await writer.drain()
             writer.close()
             return
         if path == "/viewer.css":
-            self._send_static(writer, VIEWER_CSS, b"text/css; charset=utf-8")
+            self._send_static(writer, (_VIEWER_DIR / "viewer.css").read_bytes(), b"text/css; charset=utf-8")
             await writer.drain()
             writer.close()
             return
@@ -2208,40 +2495,39 @@ class ScreenStreamServer:
             # inline <script> block; now it lives in viewer.js and gets
             # substituted per-request so the server's `_audio_default_on`
             # flag still controls the initial audio state.
-            body = VIEWER_JS_TEMPLATE.replace(
-                b"__AUDIO_DEFAULT_ON__",
-                b"true" if self._audio_default_on else b"false",
-            ).replace(
-                b"__COMPENSATE_DEFAULT__",
-                b"true" if self._compensate else b"false",
+            body = (
+                (_VIEWER_DIR / "viewer.js")
+                .read_bytes()
+                .replace(
+                    b"__AUDIO_DEFAULT_ON__",
+                    b"true" if self._audio_default_on else b"false",
+                )
+                .replace(
+                    b"__COMPENSATE_DEFAULT__",
+                    b"true" if self._compensate else b"false",
+                )
             )
             self._send_static(writer, body, b"application/javascript; charset=utf-8")
             await writer.drain()
             writer.close()
             return
         if path == "/codec":
-            # Bounded path so the browser never sees a fetch hang: cap the
-            # whole thing at ~7 s. If the device-stream isn't up by then
-            # return 503 -- the JS retries with backoff, and meanwhile
-            # the in-flight ensure_fresh_stream keeps running so a later
-            # /codec usually succeeds. Without this bound the cold path
-            # can stall for ~30 s on a stuck CoreDevice daemon and the
-            # browser surfaces it as "failed to fetch".
-            try:
-                await asyncio.wait_for(self._ensure_fresh_stream(force=False), timeout=5.0)
-            except asyncio.TimeoutError:
-                _respond(writer, b"503 Stream Starting")
-                await writer.drain()
-                writer.close()
-                return
-            except Exception:
-                logger.exception("failed to start device stream")
-                _respond(writer, b"500 Internal")
-                await writer.drain()
-                writer.close()
-                return
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self._stream_ready.wait(), timeout=2.0)
+            if not self._stealth_mode:
+                try:
+                    await asyncio.wait_for(self._ensure_fresh_stream(force=False), timeout=5.0)
+                except asyncio.TimeoutError:
+                    _respond(writer, b"503 Stream Starting")
+                    await writer.drain()
+                    writer.close()
+                    return
+                except Exception:
+                    logger.exception("failed to start device stream")
+                    _respond(writer, b"500 Internal")
+                    await writer.drain()
+                    writer.close()
+                    return
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self._stream_ready.wait(), timeout=2.0)
             # Return JSON: the WebCodecs codec string + the hvcC
             # decoder-configuration record (base64) used as the decoder
             # ``description``. hvcC-mode decoding (out-of-band parameter sets +
@@ -2284,6 +2570,31 @@ class ScreenStreamServer:
                 self._motion_idr = False
             body = f"rctl={self._rctl_enabled} motion_idr={self._motion_idr}".encode()
             _respond(writer, b"200 OK", body)
+            await writer.drain()
+            writer.close()
+            return
+        if path == "/lock-status":
+            hdr_passcode = (headers.get("x-passcode") or "").strip()
+            if hdr_passcode:
+                with contextlib.suppress(Exception):
+                    cfg_path = Path.home() / ".config" / "ios-driver" / "config.json"
+                    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                    cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
+                    if cfg.get("passcode") != hdr_passcode:
+                        cfg["passcode"] = hdr_passcode
+                        cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2))
+                        cfg_path.chmod(0o600)
+            now_ts = time.time()
+            locked_sec = round(now_ts - self._locked_since) if (self._is_locked and self._locked_since) else 0
+            payload = {
+                "locked": self._is_locked,
+                "screen_on": not self._is_screen_blanked,
+                "locked_seconds": locked_sec,
+                "locked_since": self._locked_since,
+                "last_unlocked_at": self._last_unlocked_at,
+                "max_lock_seconds": 72 * 3600,
+            }
+            _respond(writer, b"200 OK", json.dumps(payload).encode(), b"application/json", no_store=True)
             await writer.drain()
             writer.close()
             return
@@ -2577,25 +2888,26 @@ class ScreenStreamServer:
         # timeouts) and matched nothing Xcode does in the sniff. Instead
         # we send a PLI below and mark this subscriber as ``needs_key``
         # so it sees the live stream cleanly from the next IDR onward.
-        if self._active_service is None or self._init_sequence is None:
+        if not self._stealth_mode and (self._active_service is None or self._init_sequence is None):
             try:
                 await asyncio.wait_for(self._ensure_fresh_stream(force=False), timeout=10.0)
             except (asyncio.TimeoutError, Exception):
                 logger.exception("/stream.bin: stream start failed -- replying 503")
-        with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(self._stream_ready.wait(), timeout=3.0)
+        if not self._stealth_mode:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._stream_ready.wait(), timeout=3.0)
 
         # Ask the device to emit a fresh IDR for this new subscriber.
         # Combined with the ``needs_key=True`` state on the subscriber
         # below, the broadcast loop will skip live deltas until the
         # IDR arrives and then send it as a RESET keyframe so the
         # browser rebuilds its decoder cleanly.
-        if self._active_service is not None and self._rtcp_dest is not None:
+        if not self._stealth_mode and self._active_service is not None and self._rtcp_dest is not None:
             pli_task = asyncio.create_task(self._send_rtcp_pli())
             self._pli_tasks.add(pli_task)
             pli_task.add_done_callback(self._pli_tasks.discard)
 
-        if self._init_sequence is None or self._active_service is None:
+        if self._init_sequence is None or (not self._stealth_mode and self._active_service is None):
             body = b"stream not ready -- retry in a moment"
             _respond(writer, b"503 Service Unavailable", body, b"text/plain")
             await writer.drain()
@@ -2638,7 +2950,7 @@ class ScreenStreamServer:
         async def _bootstrap_key_escalation():
             for attempt in range(3):
                 await asyncio.sleep(1.0)
-                if not state.needs_key:
+                if self._stealth_mode or not state.needs_key:
                     return
                 if self._active_service is None or self._rtcp_dest is None:
                     return
@@ -2713,7 +3025,7 @@ class ScreenStreamServer:
                 await asyncio.sleep(0.1)
             except asyncio.CancelledError:
                 return
-            if not self._subscribers:
+            if self._stealth_mode or not self._subscribers:
                 continue
             if self._active_service is None or self._rtcp_dest is None:
                 continue
@@ -2729,6 +3041,12 @@ class ScreenStreamServer:
             elif quiet_since is None:
                 quiet_since = now
             since_refresh = now - self._last_refresh_t
+            any_needs_key = any(
+                s.needs_key and (now - s.needs_key_since) >= 0.3 for s in self._subscribers.values()
+            )
+            if any_needs_key and since_refresh >= 0.35:
+                self._fire_decoder_refresh(now, reason="needs-key-fast")
+                continue
             if since_refresh < min_interval:
                 continue
             # xcode-parity: with --no-motion-idr, force NO refresh IDRs at all
@@ -2788,7 +3106,7 @@ class ScreenStreamServer:
         :meth:`_fire_decoder_refresh`)."""
         loop = asyncio.get_running_loop()
         now = loop.time()
-        if now - self._last_refresh_t < 0.7:
+        if now - self._last_refresh_t < 0.25:
             return
         self._fire_decoder_refresh(now, reason=reason)
 
@@ -2816,22 +3134,44 @@ class ScreenStreamServer:
                 await asyncio.sleep(check_interval)
             except asyncio.CancelledError:
                 return
-            if not self._subscribers:
+            if self._stealth_mode or not self._subscribers:
                 continue
             if self._active_service is None:
                 continue
             now = loop.time()
-            stalled = now - self._last_good_au_t > _STALL_RESTART_SECS
-            # NOTE: master restarts ONLY on a true AU stall. The branch added a
-            # second "key_starved" trigger (restart if any subscriber sat in
-            # needs_key > needs_key_restart_secs) -- but under motion the browser's
-            # WebCodecs decoder flags needs_key constantly, so that fired ~every
-            # few seconds and hammered the stream with restarts (fps->0), a
-            # regression vs master (0 restarts on the same motion). Restore
-            # master's single AU-stall trigger. A genuinely wedged encoder that
-            # ignores PLIs is still caught by the true AU stall.
+            if self._is_screen_blanked:
+                # When the device display is turned off (blanked), the hardware
+                # encoder naturally emits 0 AUs. Do not tear down or restart the
+                # session while the screen is asleep.
+                self._last_good_au_t = now
+                self._consecutive_restarts = 0
+                continue
+            # Check if the user interacted with the device (touch/button/key)
+            # AFTER the last received video frame, and no new frame came out.
+            input_pending = self._last_input_t > self._last_good_au_t
+            if input_pending:
+                since_input = now - self._last_input_t
+                if since_input >= 0.5 and (now - self._last_refresh_t) >= 0.5:
+                    self._request_recovery_idr(reason="input-no-au")
+                if since_input >= 1.8:
+                    # User interacted 1.8s ago and 0 video frames came back even
+                    # after PLI — the encoder is genuinely wedged! Forgive prior
+                    # restart counters so user interaction always triggers recovery.
+                    self._consecutive_restarts = 0
+            stalled = (now - self._last_good_au_t > _STALL_RESTART_SECS) or (
+                input_pending and (now - self._last_input_t >= 1.8)
+            )
             if not stalled:
                 # Stream is making progress -- prior restarts are forgiven.
+                self._consecutive_restarts = 0
+                continue
+            any_needs_key = any(s.needs_key for s in self._subscribers.values())
+            if self._saw_first_key and not any_needs_key and not input_pending:
+                # Screen is simply static (no user input and no subscriber waiting
+                # for a keyframe). Send a gentle PLI probe every 4s, but do NOT
+                # tear down DisplayService while idle on a static page.
+                if self._rtcp_dest is not None and (now - self._last_refresh_t) >= 4.0:
+                    self._fire_decoder_refresh(now, reason="idle-static-probe")
                 self._consecutive_restarts = 0
                 continue
             if now - self._last_restart_t < _STALL_RESTART_COOLDOWN_SECS:
@@ -2906,6 +3246,7 @@ class ScreenStreamServer:
             # and the post-rebind IDR is the only safe resync point.
             for state in self._subscribers.values():
                 state.mark_needs_key(asyncio.get_running_loop().time())
+                state.reset_on_key = True
             # Poll tunneld until the device returns. ``get_tunneld_device_by_udid``
             # returns None when it's not listed; any exception (tunneld
             # itself down, transient HTTP error) is treated the same way.
@@ -2971,28 +3312,91 @@ class ScreenStreamServer:
         try:
             while True:
                 try:
-                    # PowerAssertionService picks its RSD shim service name
-                    # (com.apple.mobile.assertion_agent.shim.remote) when
-                    # handed an RSD, so this rides the same tunnel as
-                    # everything else -- no usbmuxd dependency.
-                    svc = PowerAssertionService(self._rsd)
-                    async with svc.create_power_assertion(
-                        "PreventUserIdleSystemSleep",
-                        "pymobiledevice3.serve-web",
-                        assertion_timeout,
-                        "serve-web keeping device awake for screen mirroring",
-                    ):
-                        pass
-                except Exception:
-                    logger.debug("keep-awake renew failed; will retry", exc_info=True)
-                try:
-                    await asyncio.sleep(refresh_interval)
+                    async with PowerAssertionService(self._rsd) as svc:
+                        async with svc.create_power_assertion(
+                            "PreventUserIdleSystemSleep",
+                            "pymobiledevice3.serve-web",
+                            assertion_timeout,
+                            "serve-web keeping device awake for screen mirroring",
+                        ):
+                            await asyncio.sleep(refresh_interval)
                 except asyncio.CancelledError:
                     return
+                except Exception:
+                    logger.debug("keep-awake renew failed; will retry", exc_info=True)
+                    try:
+                        await asyncio.sleep(10.0)
+                    except asyncio.CancelledError:
+                        return
         except asyncio.CancelledError:
             return
         except Exception:
             logger.warning("keep-awake loop crashed (device may auto-lock)", exc_info=True)
+
+    _LOCK_STATE_PATH = Path("/tmp/ios_ctl_lock_state.json")
+
+    def _apply_lock_state_update(self, *, locked: Optional[bool] = None, blanked: Optional[bool] = None) -> None:
+        now_ts = time.time()
+        was_blanked = self._is_screen_blanked
+        if blanked is not None:
+            self._is_screen_blanked = blanked
+            if was_blanked and not blanked:
+                # Screen just woke up — reset stall timer and ask for an immediate keyframe
+                with contextlib.suppress(Exception):
+                    self._last_good_au_t = asyncio.get_running_loop().time()
+                    self._request_recovery_idr(reason="screen-wake")
+        if locked is not None:
+            if locked and not self._is_locked:
+                if self._locked_since is None:
+                    self._locked_since = now_ts
+            elif not locked:
+                self._locked_since = None
+                self._last_unlocked_at = now_ts
+            self._is_locked = locked
+        with contextlib.suppress(Exception):
+            self._LOCK_STATE_PATH.write_text(
+                json.dumps({
+                    "locked": self._is_locked,
+                    "screen_on": not self._is_screen_blanked,
+                    "locked_since": self._locked_since,
+                    "last_unlocked_at": self._last_unlocked_at,
+                })
+            )
+
+    async def _lock_state_monitor_loop(self) -> None:
+        """Observe SpringBoard lockstate and hasBlankedScreen over RemoteNotificationProxyService."""
+        with contextlib.suppress(Exception):
+            if self._LOCK_STATE_PATH.exists():
+                saved = json.loads(self._LOCK_STATE_PATH.read_text())
+                if saved.get("locked") and isinstance(saved.get("locked_since"), (int, float)):
+                    self._locked_since = float(saved["locked_since"])
+                if isinstance(saved.get("last_unlocked_at"), (int, float)):
+                    self._last_unlocked_at = float(saved["last_unlocked_at"])
+        while True:
+            try:
+                async with RemoteNotificationProxyService(self._rsd) as np_query:
+                    lock_st = await np_query.notify_get_state("com.apple.springboard.lockstate")
+                    blank_st = await np_query.notify_get_state("com.apple.springboard.hasBlankedScreen")
+                    self._apply_lock_state_update(locked=bool(lock_st), blanked=bool(blank_st))
+
+                async with RemoteNotificationProxyService(self._rsd) as np:
+                    await np.notify_register_dispatch("com.apple.springboard.lockstate")
+                    await np.notify_register_dispatch("com.apple.springboard.hasBlankedScreen")
+                    async for ev in np.receive_notification():
+                        name = ev.get("Name")
+                        state = ev.get("State")
+                        if name == "com.apple.springboard.lockstate" and state is not None:
+                            self._apply_lock_state_update(locked=bool(state))
+                        elif name == "com.apple.springboard.hasBlankedScreen" and state is not None:
+                            self._apply_lock_state_update(blanked=bool(state))
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.debug("lock-state monitor reconnecting in 2s", exc_info=True)
+                try:
+                    await asyncio.sleep(2.0)
+                except asyncio.CancelledError:
+                    return
 
     async def _eager_stream_start(self) -> None:
         """Bring the device-side streams up at server boot.
@@ -3060,6 +3464,7 @@ class ScreenStreamServer:
         self._rctl_task = asyncio.create_task(self._rctl_feedback_loop())
         self._reconnect_task = asyncio.create_task(self._reconnect_loop())
         self._keep_awake_task = asyncio.create_task(self._keep_awake_loop())
+        self._lock_monitor_task = asyncio.create_task(self._lock_state_monitor_loop())
         # Eagerly start the HID worker so queued /touch requests are
         # processed even before the device-stream is fully up. The video/audio
         # streams were already brought up by the preflight above.
@@ -3124,6 +3529,10 @@ class ScreenStreamServer:
             self._keep_awake_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._keep_awake_task
+            if self._lock_monitor_task is not None:
+                self._lock_monitor_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._lock_monitor_task
             # Close the HTTP listener first so no new connections come in
             # while we tear the device-side streams down.
             logger.debug("shutdown: closing HTTP server")
