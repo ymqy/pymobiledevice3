@@ -2,7 +2,7 @@
 <html lang="en"><head><meta charset="utf-8"><title>pymobiledevice3 screen</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="icon" type="image/png" href="/logo.png">
-<link rel="stylesheet" href="/viewer.css"></head>
+<link rel="stylesheet" href="/viewer.css?v=20261107"></head>
 <body class="frame-on">
 <header id="topbar">
  <img id="brand-logo" src="/logo.png" alt="" width="22" height="26">
@@ -17,6 +17,11 @@
   </svg>
   <span>keyboard</span>
  </div>
+ <div id="lock-chip" class="chip lock-level-safe" title="连续锁屏时长与 72 小时自动重启倒计时">
+  <span id="lock-chip-dot" class="lock-dot"></span>
+  <span id="lock-chip-text">已解锁 · 72h 保护正常</span>
+ </div>
+ <button id="stream-mode-btn" class="chip stream-mode-live" type="button" title="点击切换：60fps视频流 / 隐身无共享模式 (消除手机顶部蓝紫色屏幕共享图标，银行App可用，画面切换为DVT实时帧，触控与按键照常可用)">🎬 视频流: 开启 (点此去共享标)</button>
  <div id="fps" class="chip">— fps</div>
 </header>
 <div id="workspace">
@@ -43,6 +48,7 @@
    <button class="btn" id="sound-toggle" type="button">Enable Sound</button>
    <button class="btn" id="style-toggle" type="button" title="toggle dark/light user-interface style">Style: ?</button>
    <h3>Session</h3>
+   <button class="btn" id="tray-stream-toggle" type="button" title="关闭视频流以消除手机状态栏蓝紫色共享图标，页面切换为 DVT 实时画面，鼠标触控/按键照常可用">🛡️ 切换隐身模式 (去共享标)</button>
    <button class="btn" id="reload-window" type="button" title="Reload this viewer page">Reload</button>
    <button class="btn" id="restart" type="button" title="full DisplayService restart">Force Restart</button>
    <button class="btn" id="help-toggle" type="button" title="Show keyboard shortcuts and tips (?)">Shortcuts &amp; help</button>
@@ -69,6 +75,9 @@
   <div id="bottom-row">
    <button class="btn" data-swipe="left" title="Swipe left across the middle of the screen">← Swipe</button>
    <button class="btn" data-btn="home" title="Ctrl+H (or right-click the screen)">Home</button>
+   <button class="btn" id="bottom-swipe-up" title="从底部上滑呼出锁屏密码界面 / 回到桌面">↑ 上滑</button>
+   <button class="btn" data-btn="lock" title="按下电源键锁屏 / 唤醒 (Ctrl+L)">🔒 锁屏</button>
+   <button class="btn" id="bottom-unlock-btn" title="一键唤醒并输入锁屏密码解锁">🔓 解锁</button>
    <button class="btn" data-btn="siri" title="Ctrl+S">Siri</button>
    <button class="btn" data-swipe="right" title="Swipe right across the middle of the screen">Swipe →</button>
   </div>
@@ -78,6 +87,54 @@
  <aside id="right-tray" class="tray">
   <button class="tray-toggle btn" data-tray="right" title="Collapse this panel" aria-label="Collapse right panel"></button>
   <div class="tray-content">
+   <h3>Lock &amp; Unlock (锁屏 / 解锁)</h3>
+   <div id="unlock-panel" style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px;">
+    <div id="lock-status-card" class="lock-card lock-level-safe">
+     <div class="lock-card-header">
+      <span id="lock-state-badge">🟢 已解锁 · 屏幕亮起</span>
+      <span id="lock-level-label" class="lock-level-pill">安全 (&lt;24h)</span>
+     </div>
+     <div class="lock-card-metrics">
+      <div class="lock-metric">
+       <span class="lock-metric-label">当前连续锁屏</span>
+       <span id="lock-duration-val" class="lock-metric-val">00:00:00</span>
+      </div>
+      <div class="lock-metric">
+       <span class="lock-metric-label">距 72h 限制还剩</span>
+       <span id="lock-remain-val" class="lock-metric-val">72h 00m</span>
+      </div>
+     </div>
+     <div class="lock-progress-track" title="iOS 连续 72 小时锁屏未解锁将触发 USB/无线限制与强制手动输入密码">
+      <div id="lock-progress-fill" class="lock-progress-fill" style="width:0%"></div>
+      <span class="lock-tick" style="left:33.33%" title="24h"></span>
+      <span class="lock-tick" style="left:66.67%" title="48h"></span>
+      <span class="lock-tick" style="left:83.33%" title="60h"></span>
+     </div>
+     <div class="lock-legend">
+      <span class="leg-safe">● &lt;24h 安全</span>
+      <span class="leg-notice">● 24-48h 注意</span>
+      <span class="leg-warn">● 48-60h 警告</span>
+      <span class="leg-danger">● ≥60h 危险</span>
+     </div>
+    </div>
+    <div style="display:flex;gap:6px;">
+     <input id="unlock-passcode" type="password" inputmode="numeric" placeholder="锁屏密码 (自动保存)" style="flex:1;min-width:0;padding:5px 8px;border-radius:6px;border:1px solid #3a3a3c;background:#1c1c1e;color:#f2f2f7;font-size:12px;" />
+     <button class="btn" data-btn="lock" type="button" title="按下电源键锁屏 / 唤醒 (Ctrl+L)">🔒 锁屏</button>
+     <button class="btn" id="unlock-run-btn" type="button" title="一键唤醒屏幕 + 上滑呼出密码框 + 自动输入密码">🔓 解锁</button>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(5,1fr);gap:4px;">
+     <button class="btn unlock-digit" data-digit="1" type="button">1</button>
+     <button class="btn unlock-digit" data-digit="2" type="button">2</button>
+     <button class="btn unlock-digit" data-digit="3" type="button">3</button>
+     <button class="btn unlock-digit" data-digit="4" type="button">4</button>
+     <button class="btn unlock-digit" data-digit="5" type="button">5</button>
+     <button class="btn unlock-digit" data-digit="6" type="button">6</button>
+     <button class="btn unlock-digit" data-digit="7" type="button">7</button>
+     <button class="btn unlock-digit" data-digit="8" type="button">8</button>
+     <button class="btn unlock-digit" data-digit="9" type="button">9</button>
+     <button class="btn unlock-digit" data-digit="0" type="button">0</button>
+    </div>
+   </div>
    <h3>Clipboard
     <button class="btn" id="clipboard-toggle" type="button" title="Toggle the clipboard panel. When off, send/get are disabled.">on</button>
     <button class="btn" id="clipboard-sync" type="button" title="Share the clipboard: text and images copied on the device land in this computer's clipboard, and what you copy here is pasted on the device.">Sync: off</button>
@@ -119,5 +176,5 @@
   <p>Click + drag on the canvas to interact with the touchscreen. Letter / arrow / modifier keys are forwarded to the device whenever the canvas has focus — the keyboard badge in the top bar lights up while that's the case. The buttons on the edges of the phone frame are the real hardware buttons (hover for their names) and stay pressed for as long as you hold them, so a long press on Power or a volume button does what it does on the phone. Click outside the canvas (a tray button, the clipboard textarea, anywhere on the page chrome) to drop capture so Ctrl-L, Cmd-W and other browser shortcuts work normally; clicking back onto the canvas resumes capture. Clipboard <b>Sync</b> shares the clipboard both ways, text and images: what you copy on the device lands in this computer's clipboard (while this page is focused; otherwise as soon as you return to it), and whatever you copied here is on the device by the time you paste there. It needs a secure context (localhost or <code>--https</code>) and the browser's clipboard permission. Rotate ↺ / ↻ flip the device 90° (both the device and the canvas). The right-side panel toggles iOS appearance + accessibility knobs (light/dark, dynamic text size, reduce motion, reduce transparency, increase contrast, button borders, color filter, liquid-glass opacity) via the CoreDevice <code>ConfigurationService</code>.</p>
  </div>
 </div>
-<script src="/viewer.js"></script>
+<script src="/viewer.js?v=20261107"></script>
 </body></html>

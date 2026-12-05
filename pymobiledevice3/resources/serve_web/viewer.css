@@ -219,3 +219,49 @@
              font-size:18px;line-height:1;background:transparent;border:0;
              color:var(--muted);cursor:pointer}
  #help-close:hover{color:#fff}
+
+ /* ----- Lock Duration & 72-Hour Severity Styles ----- */
+ .lock-level-safe{--lv-color:#30d158;--lv-bg:rgba(48,209,88,.12);--lv-border:rgba(48,209,88,.45)}
+ .lock-level-notice{--lv-color:#ffd60a;--lv-bg:rgba(255,214,10,.14);--lv-border:rgba(255,214,10,.5)}
+ .lock-level-warn{--lv-color:#ff9f0a;--lv-bg:rgba(255,159,10,.16);--lv-border:rgba(255,159,10,.55)}
+ .lock-level-danger{--lv-color:#ff453a;--lv-bg:rgba(255,69,58,.2);--lv-border:rgba(255,69,58,.75);
+                    animation:lock-danger-pulse 1.4s ease-in-out infinite}
+ @keyframes lock-danger-pulse{
+  0%,100%{box-shadow:0 0 0 0 rgba(255,69,58,.4)}
+  50%{box-shadow:0 0 12px 2px rgba(255,69,58,.65)}
+ }
+ #lock-chip{background:var(--lv-bg);border-color:var(--lv-border);color:var(--lv-color);
+            font-weight:600;transition:all .25s ease}
+ .lock-dot{width:8px;height:8px;border-radius:50%;background:var(--lv-color);
+           box-shadow:0 0 6px var(--lv-color);flex:none}
+ .lock-card{background:var(--bg);border:1px solid var(--lv-border);border-radius:10px;
+            padding:8px 10px;display:flex;flex-direction:column;gap:7px;
+            box-shadow:inset 0 0 24px var(--lv-bg);transition:border-color .25s ease,box-shadow .25s ease}
+ .lock-card-header{display:flex;align-items:center;justify-content:space-between;gap:6px;
+                   font-size:12px;font-weight:600;color:var(--text)}
+ .lock-level-pill{font-size:10.5px;padding:1px 7px;border-radius:999px;
+                  background:var(--lv-bg);border:1px solid var(--lv-border);color:var(--lv-color);
+                  font-weight:600;white-space:nowrap}
+ .lock-card-metrics{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+ .lock-metric{background:rgba(255,255,255,.03);border:1px solid var(--panel-border);
+              border-radius:7px;padding:5px 7px;display:flex;flex-direction:column;gap:2px}
+ .lock-metric-label{font-size:10px;color:var(--muted)}
+ .lock-metric-val{font:600 13.5px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;
+                  color:var(--lv-color);font-variant-numeric:tabular-nums}
+ .lock-progress-track{position:relative;height:7px;background:#10151c;border-radius:999px;
+                      border:1px solid var(--panel-border);overflow:hidden}
+ .lock-progress-fill{height:100%;background:var(--lv-color);border-radius:999px;
+                     transition:width .35s ease,background-color .25s ease}
+ .lock-tick{position:absolute;top:0;bottom:0;width:1px;background:rgba(255,255,255,.28)}
+ .lock-legend{display:flex;justify-content:space-between;font-size:9.5px;color:var(--muted);
+              font-variant-numeric:tabular-nums}
+ .lock-legend .leg-safe{color:#30d158}
+ .lock-legend .leg-notice{color:#ffd60a}
+ .lock-legend .leg-warn{color:#ff9f0a}
+ .lock-legend .leg-danger{color:#ff453a}
+ #stream-mode-btn{cursor:pointer;font-family:inherit;font-weight:600;transition:all .2s ease}
+ #stream-mode-btn.stream-mode-live{border-color:var(--blue-deep);color:#9ecbff;background:rgba(55,114,162,.18)}
+ #stream-mode-btn.stream-mode-live:hover{background:rgba(55,114,162,.3)}
+ #stream-mode-btn.stream-mode-stealth{border-color:#00d4b2;color:#00f5d4;background:rgba(0,212,178,.18);
+                                      box-shadow:0 0 10px rgba(0,212,178,.28)}
+ #stream-mode-btn.stream-mode-stealth:hover{background:rgba(0,212,178,.3)}

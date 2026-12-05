@@ -111,13 +111,21 @@ setInterval(render, 250);
 // what the status panel's `frames: N` counter doesn't make obvious.
 let _fpsLastFc = 0;
 let _fpsLastT = (typeof performance !== 'undefined') ? performance.now() : Date.now();
+let _deviceScreenOn = true;
 setInterval(() => {
     const now = (typeof performance !== 'undefined') ? performance.now() : Date.now();
     const dtSec = (now - _fpsLastT) / 1000;
     const dFrames = frameCount - _fpsLastFc;
     _fpsLastT = now;
     _fpsLastFc = frameCount;
-    if (fpsEl) fpsEl.textContent = (dtSec > 0 ? (dFrames / dtSec) : 0).toFixed(1) + ' fps';
+    if (fpsEl) {
+        const fpsVal = dtSec > 0 ? (dFrames / dtSec) : 0;
+        if (dFrames === 0 && frameCount > 0 && _deviceScreenOn) {
+            fpsEl.textContent = '0.0 fps (静止)';
+        } else {
+            fpsEl.textContent = fpsVal.toFixed(1) + ' fps';
+        }
+    }
 }, 1000);
 
 function hex(u8, n=24) {
@@ -162,11 +170,21 @@ function touchCoords(e) {
     };
 }
 
+let _lastInputAt = 0;
+let _lastInputFc = 0;
+let _inputPliSent = false;
+let _activeStreamAbort = null;
+
 async function postJson(path, payload) {
     // Note: do NOT pass {keepalive: true} -- that triggers fetch's
     // "send during page unload" path which has body-size limits and
     // queues requests differently; we want plain HTTP/1.1 keep-alive
     // (the default) so pointer events stream over one TCP.
+    if (path === '/touch' || path === '/button' || path === '/key' || path === '/unlock') {
+        _lastInputAt = performance.now();
+        _lastInputFc = frameCount;
+        _inputPliSent = false;
+    }
     try {
         await fetch(path, {
             method: 'POST',
@@ -913,7 +931,7 @@ function detectContentCrop(f) {
 
 function drawFrame(f) {
     const sideways = Math.abs(visualRotation % 180) === 90;
-    const fw = f.displayWidth, fh = f.displayHeight;
+    const fw = f.displayWidth || f.width, fh = f.displayHeight || f.height;
     const targetW = sideways ? fh : fw;
     const targetH = sideways ? fw : fh;
     if (window.LOCKCANVAS) {
@@ -957,7 +975,8 @@ function drawPending() {
     const f = pendingFrame;
     pendingFrame = null;
     if (!f) return;
-    const landscape = f.displayWidth > f.displayHeight;
+    const fw = f.displayWidth || f.width, fh = f.displayHeight || f.height;
+    const landscape = fw > fh;
     if (lastFrameLandscape !== null && landscape !== lastFrameLandscape && visualRotation !== 0) {
         // iOS rerendered the buffer in the new orientation — content is
         // now natively upright, so drop our in-canvas rotation.
@@ -970,7 +989,7 @@ function drawPending() {
     // throttle, so a cached crop applied to a mismatched frame zooms a full
     // frame into its top-left (the "smaller screen over the old full screen"
     // artifact). Per-frame detection keeps the crop matched to the frame.
-    if (window.COMPENSATE) detectContentCrop(f); else { _cropSrcW = 0; _cropSrcH = 0; }
+    if (window.COMPENSATE && !f._isDvt) detectContentCrop(f); else { _cropSrcW = 0; _cropSrcH = 0; }
     try {
         drawFrame(f);
     } catch (e) {
@@ -1001,44 +1020,321 @@ function drawPending() {
 //     location.reload() here -- a reload would resuspend the
 //     AudioContext (browsers require a user gesture to play audio after
 //     navigation) and the user would silently lose sound.
+// ----- Lock-status monitor + Smart offline overlay (no false offline on static screens!) -----
+// On iOS DisplayService, when the screen is completely static (e.g. Settings page
+// with no animations), the hardware encoder emits 0 frames until a pixel changes.
+// We poll GET /lock-status every 1 s:
+//   - If /lock-status responds and screen_on === true, the stream is healthy and
+//     merely static: NEVER show "Stream offline — waiting for frames…"!
+//   - If screen_on === false (phone display is blanked/asleep), show a friendly
+//     sleep banner reminding the user they can click "🔓 解锁" to wake it.
+//   - Only if /lock-status itself fails for >= 3 consecutive seconds (actual server
+//     disconnect) do we show "Stream offline — waiting for frames…".
 const offlineOverlay = document.getElementById('offline-overlay');
-const OFFLINE_GRACE_SECS = 3;
-const PLI_AFTER_SECS = 8;        // first PLI nudge once we've been offline this long
-const PLI_REPEAT_SECS = 6;       // keep pinging while still offline
-const RESTART_AFTER_SECS = 25;   // give up on PLI; full session restart (no reload)
-const RESTART_REPEAT_SECS = 30;  // if still offline after this much more, restart again
-let _lastFc = -1, _stableSec = 0, _nextPliSec = 0, _nextRestartSec = 0;
-setInterval(() => {
-    if (frameCount === 0) {
-        offlineOverlay.classList.add('hidden');
-        _lastFc = 0; _stableSec = 0; _nextPliSec = 0; _nextRestartSec = 0;
-        return;
+const offlineOverlaySpan = offlineOverlay ? offlineOverlay.querySelector('span') : null;
+const lockChipEl = document.getElementById('lock-chip');
+const lockChipTextEl = document.getElementById('lock-chip-text');
+const lockCardEl = document.getElementById('lock-status-card');
+const lockStateBadgeEl = document.getElementById('lock-state-badge');
+const lockLevelLabelEl = document.getElementById('lock-level-label');
+const lockDurationValEl = document.getElementById('lock-duration-val');
+const lockRemainValEl = document.getElementById('lock-remain-val');
+const lockProgressFillEl = document.getElementById('lock-progress-fill');
+
+const _mockLockHoursParam = new URLSearchParams(location.search).get('mock_lock_hours');
+const _mockLockHours = _mockLockHoursParam !== null ? parseFloat(_mockLockHoursParam) : null;
+
+function formatHMS(totalSec) {
+    const s = Math.max(0, Math.floor(totalSec));
+    const hh = String(Math.floor(s / 3600)).padStart(2, '0');
+    const mm = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
+    const ss = String(s % 60).padStart(2, '0');
+    return `${hh}:${mm}:${ss}`;
+}
+
+function formatRemainHM(remainSec) {
+    const s = Math.max(0, Math.floor(remainSec));
+    const hh = Math.floor(s / 3600);
+    const mm = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
+    return `${hh}h ${mm}m`;
+}
+
+const LOCK_LEVEL_CLASSES = ['lock-level-safe', 'lock-level-notice', 'lock-level-warn', 'lock-level-danger'];
+function applyLockLevelClass(el, cls) {
+    if (!el) return;
+    LOCK_LEVEL_CLASSES.forEach(c => el.classList.remove(c));
+    el.classList.add(cls);
+}
+
+function renderLockStatus(data) {
+    const maxSec = (data && data.max_lock_seconds) ? data.max_lock_seconds : (72 * 3600);
+    let locked = !!(data && data.locked);
+    let screenOn = (data && typeof data.screen_on === 'boolean') ? data.screen_on : true;
+    let lockedSec = (data && typeof data.locked_seconds === 'number') ? data.locked_seconds : 0;
+
+    if (_mockLockHours !== null && !Number.isNaN(_mockLockHours)) {
+        locked = _mockLockHours > 0;
+        lockedSec = Math.round(_mockLockHours * 3600);
     }
-    if (frameCount === _lastFc) {
-        _stableSec += 1;
-        if (_stableSec >= OFFLINE_GRACE_SECS) {
-            offlineOverlay.classList.remove('hidden');
-            if (_stableSec >= RESTART_AFTER_SECS && _stableSec >= _nextRestartSec) {
-                _nextRestartSec = _stableSec + RESTART_REPEAT_SECS;
-                log('auto-recover: /restart (offline ' + _stableSec + 's, no reload — audio stays attached)');
-                fetch('/restart', {method: 'POST', cache: 'no-store'})
-                    .catch(err => log('auto restart err: ' + (err.message || err)));
-            } else if (_stableSec >= PLI_AFTER_SECS && _stableSec >= _nextPliSec) {
-                _nextPliSec = _stableSec + PLI_REPEAT_SECS;
-                log('auto-recover: /pli (offline ' + _stableSec + 's)');
-                fetch('/pli', {method: 'POST', cache: 'no-store'})
-                    .catch(err => log('auto pli err: ' + (err.message || err)));
+
+    _deviceScreenOn = screenOn;
+    const lockedHours = locked ? (lockedSec / 3600) : 0;
+    const remainSec = locked ? Math.max(0, maxSec - lockedSec) : maxSec;
+    const pct = locked ? Math.min(100, Math.max(0, (lockedSec / maxSec) * 100)) : 0;
+
+    let levelClass = 'lock-level-safe';
+    let levelName = '安全 (<24h)';
+    let dotEmoji = '🟢';
+    if (locked) {
+        if (lockedHours >= 60) {
+            levelClass = 'lock-level-danger';
+            levelName = '危险 (≥60h 即将触发72h重启!)';
+            dotEmoji = '🔴';
+        } else if (lockedHours >= 48) {
+            levelClass = 'lock-level-warn';
+            levelName = '警告 (48–60h)';
+            dotEmoji = '🟠';
+        } else if (lockedHours >= 24) {
+            levelClass = 'lock-level-notice';
+            levelName = '注意 (24–48h)';
+            dotEmoji = '🟡';
+        } else {
+            levelClass = 'lock-level-safe';
+            levelName = '安全 (<24h)';
+            dotEmoji = '🟢';
+        }
+    }
+
+    applyLockLevelClass(lockChipEl, levelClass);
+    applyLockLevelClass(lockCardEl, levelClass);
+
+    const hms = formatHMS(locked ? lockedSec : 0);
+    const rem = formatRemainHM(remainSec);
+
+    if (lockChipTextEl) {
+        if (!locked) {
+            lockChipTextEl.textContent = `已解锁 (${screenOn ? '亮屏' : '息屏'}) · 距72h限制 ${rem}`;
+        } else {
+            lockChipTextEl.textContent = `${dotEmoji} 已锁屏 ${hms} · 距72h剩 ${rem}`;
+        }
+    }
+    if (lockStateBadgeEl) {
+        if (!locked) {
+            lockStateBadgeEl.textContent = `🟢 已解锁 · ${screenOn ? '屏幕亮起' : '屏幕息屏'}`;
+        } else {
+            lockStateBadgeEl.textContent = `${dotEmoji} 已锁屏 · ${screenOn ? '锁屏亮起' : '屏幕已息屏'}`;
+        }
+    }
+    if (lockLevelLabelEl) lockLevelLabelEl.textContent = levelName;
+    if (lockDurationValEl) lockDurationValEl.textContent = hms;
+    if (lockRemainValEl) lockRemainValEl.textContent = rem;
+    if (lockProgressFillEl) lockProgressFillEl.style.width = pct.toFixed(2) + '%';
+
+    if (data && typeof data.stealth_mode === 'boolean') {
+        applyStealthModeUI(data.stealth_mode);
+    }
+}
+
+const streamModeBtn = document.getElementById('stream-mode-btn');
+const trayStreamToggleBtn = document.getElementById('tray-stream-toggle');
+let _stealthMode = false;
+let _dvtLoopRunning = false;
+
+function applyStealthModeUI(stealth) {
+    const changed = (_stealthMode !== stealth);
+    _stealthMode = stealth;
+    if (streamModeBtn) {
+        streamModeBtn.classList.toggle('stream-mode-stealth', stealth);
+        streamModeBtn.classList.toggle('stream-mode-live', !stealth);
+        streamModeBtn.textContent = stealth
+            ? '🛡️ 隐身无共享模式 (点此切回60fps)'
+            : '🎬 视频流: 开启 (点此去共享标)';
+    }
+    if (trayStreamToggleBtn) {
+        trayStreamToggleBtn.classList.toggle('active', stealth);
+        trayStreamToggleBtn.textContent = stealth
+            ? '🎬 切回 60fps 视频流'
+            : '🛡️ 切换隐身模式 (去共享标)';
+    }
+    if (stealth && !_dvtLoopRunning) {
+        startDvtStreamLoop();
+    } else if (!stealth && changed) {
+        fetch('/pli', {method: 'POST', cache: 'no-store'}).catch(() => {});
+    }
+}
+
+async function toggleStealthMode() {
+    const targetStealth = !_stealthMode;
+    log(targetStealth ? 'switching to stealth DVT mode (clearing sharing indicator)...' : 'switching to 60fps video stream...');
+    try {
+        const r = await fetch('/stream-mode', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({stealth: targetStealth}),
+        });
+        if (r.ok) {
+            const j = await r.json();
+            applyStealthModeUI(!!j.stealth_mode);
+            log(j.stealth_mode ? 'stealth mode ON (no sharing icon, DVT live view)' : '60fps video stream ON');
+        }
+    } catch (e) {
+        log('stream-mode err: ' + (e.message || e));
+    }
+}
+if (streamModeBtn) streamModeBtn.addEventListener('click', toggleStealthMode);
+if (trayStreamToggleBtn) trayStreamToggleBtn.addEventListener('click', toggleStealthMode);
+
+async function startDvtStreamLoop() {
+    if (_dvtLoopRunning) return;
+    _dvtLoopRunning = true;
+    while (_stealthMode) {
+        if (!_deviceScreenOn) {
+            await new Promise(r => setTimeout(r, 400));
+            continue;
+        }
+        try {
+            const r = await fetch('/dvt-frame.jpg?t=' + Date.now(), {cache: 'no-store'});
+            if (!_stealthMode) break;
+            if (r.ok) {
+                const blob = await r.blob();
+                const bmp = await createImageBitmap(blob);
+                bmp._isDvt = true;
+                if (pendingFrame) {
+                    try { pendingFrame.close(); } catch (_) {}
+                }
+                pendingFrame = bmp;
+                if (!rafScheduled) {
+                    rafScheduled = true;
+                    requestAnimationFrame(drawPending);
+                }
+                frameCount++;
+            } else {
+                await new Promise(r => setTimeout(r, 300));
+            }
+        } catch (e) {
+            await new Promise(r => setTimeout(r, 400));
+        }
+        await new Promise(r => setTimeout(r, 40));
+    }
+    _dvtLoopRunning = false;
+}
+
+let _serverFailCount = 0;
+let _wasScreenOff = false;
+async function pollLockAndHealth() {
+    try {
+        let savedCode = '';
+        try {
+            const el = document.getElementById('unlock-passcode');
+            savedCode = (el && el.value ? el.value.trim() : '') || (localStorage.getItem('ios_ctl_passcode') || '').trim();
+        } catch (_) {}
+        const hdrs = savedCode ? {'X-Passcode': savedCode} : {};
+        const r = await fetch('/lock-status', {cache: 'no-store', headers: hdrs});
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const data = await r.json();
+        _serverFailCount = 0;
+        renderLockStatus(data);
+
+        if (!data.screen_on) {
+            _wasScreenOff = true;
+            if (offlineOverlaySpan) {
+                offlineOverlaySpan.textContent = '🌙 手机已息屏锁屏 — 点击下方「🔓 解锁」或电源键唤醒屏幕';
+            }
+            if (offlineOverlay) offlineOverlay.classList.remove('hidden');
+        } else {
+            if (_wasScreenOff) {
+                _wasScreenOff = false;
+                // Screen just woke up — nudge encoder for a fresh keyframe
+                fetch('/pli', {method: 'POST', cache: 'no-store'}).catch(() => {});
+            }
+            if (offlineOverlay) offlineOverlay.classList.add('hidden');
+            // Input-triggered liveness check: if the user clicked/swiped on the
+            // device while in 60fps video mode, a new frame MUST arrive shortly.
+            // If 0 frames arrive after user input, nudge /pli at 0.6s and
+            // auto-restart + reconnect /stream.bin at 1.8s (no page reload needed!).
+            if (!_stealthMode && _lastInputAt > 0) {
+                if (frameCount > _lastInputFc) {
+                    _lastInputAt = 0;
+                    _inputPliSent = false;
+                } else {
+                    const elapsedMs = performance.now() - _lastInputAt;
+                    if (elapsedMs >= 1800) {
+                        _lastInputAt = performance.now();
+                        _lastInputFc = frameCount;
+                        log('auto-recover: no frame after input, restarting stream...');
+                        fetch('/restart', {method: 'POST', cache: 'no-store'}).catch(() => {});
+                        if (_activeStreamAbort) {
+                            try { _activeStreamAbort.abort(); } catch (_) {}
+                        }
+                    } else if (elapsedMs >= 600 && !_inputPliSent) {
+                        _inputPliSent = true;
+                        fetch('/pli', {method: 'POST', cache: 'no-store'}).catch(() => {});
+                    }
+                }
             }
         }
-    } else {
-        if (_stableSec >= OFFLINE_GRACE_SECS) log('stream resumed after ' + _stableSec + 's');
-        _stableSec = 0;
-        _nextPliSec = 0;
-        _nextRestartSec = 0;
-        offlineOverlay.classList.add('hidden');
+    } catch (e) {
+        _serverFailCount += 1;
+        if (_serverFailCount >= 3) {
+            if (offlineOverlaySpan) {
+                offlineOverlaySpan.textContent = 'Stream offline — waiting for frames…';
+            }
+            if (offlineOverlay) offlineOverlay.classList.remove('hidden');
+        }
     }
-    _lastFc = frameCount;
-}, 1000);
+}
+pollLockAndHealth();
+setInterval(pollLockAndHealth, 1000);
+
+// ----- Lock-screen passcode unlock & swipe-up helpers -----
+(function(){
+    const DIGIT_HID = {'1':0x1E,'2':0x1F,'3':0x20,'4':0x21,'5':0x22,'6':0x23,'7':0x24,'8':0x25,'9':0x26,'0':0x27};
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const pinInput = document.getElementById('unlock-passcode');
+    if (pinInput) {
+        try { pinInput.value = localStorage.getItem('ios_ctl_passcode') || ''; } catch(e){}
+        pinInput.addEventListener('input', () => {
+            try { localStorage.setItem('ios_ctl_passcode', pinInput.value.trim()); } catch(e){}
+        });
+        pinInput.addEventListener('keydown', (e) => {
+            e.stopPropagation();
+            if (e.key === 'Enter') { e.preventDefault(); runUnlock(); }
+        });
+    }
+    async function sendDigit(ch) {
+        const u = DIGIT_HID[ch];
+        if (!u) return;
+        await postJson('/key', {usages: [u]});
+        await sleep(45);
+        await postJson('/key', {usages: []});
+        await sleep(45);
+    }
+    async function swipeUp() {
+        const x = 32768, yStart = 58000, yEnd = 14000, steps = 12;
+        await postJson('/touch', {type: 'contact', x, y: yStart});
+        for (let i = 1; i <= steps; i++) {
+            await sleep(22);
+            const y = Math.round(yStart + (yEnd - yStart) * (i / steps));
+            await postJson('/touch', {type: 'contact', x, y});
+        }
+        await postJson('/touch', {type: 'release', x, y: yEnd});
+        log('swipe up');
+    }
+    async function runUnlock() {
+        const pin = (pinInput ? pinInput.value.trim() : '');
+        await postJson('/unlock', {passcode: pin});
+        log('unlock executed');
+    }
+    document.querySelectorAll('.unlock-digit').forEach(btn => {
+        btn.addEventListener('click', () => sendDigit(btn.dataset.digit));
+    });
+    const runBtn = document.getElementById('unlock-run-btn');
+    if (runBtn) runBtn.addEventListener('click', runUnlock);
+    const bottomUnlockBtn = document.getElementById('bottom-unlock-btn');
+    if (bottomUnlockBtn) bottomUnlockBtn.addEventListener('click', runUnlock);
+    const bottomSwipeUp = document.getElementById('bottom-swipe-up');
+    if (bottomSwipeUp) bottomSwipeUp.addEventListener('click', swipeUp);
+})();
 
 // ----- Collapse recovery is SERVER-side, not here.
 // Recovery from the collapse (the device re-emitting a full-res IDR) is driven
@@ -1449,6 +1745,8 @@ async function run() {
     // (e.g. RemoteXPC handshake stuck) -- retry with backoff so a flaky
     // device daemon doesn't leave the viewer permanently dead.
     let resp = null;
+    _activeStreamAbort = new AbortController();
+    const streamSignal = _activeStreamAbort.signal;
     const streamDelays = [200, 500, 1000, 2000, 3000, 5000];
     for (let a = 0; a <= streamDelays.length; a++) {
         if (a > 0) {
@@ -1456,79 +1754,102 @@ async function run() {
             await new Promise(r => setTimeout(r, streamDelays[a - 1]));
         }
         try {
-            const r = await fetch('/stream.bin', { cache: 'no-store' });
+            const r = await fetch('/stream.bin', { cache: 'no-store', signal: streamSignal });
             if (r.ok) { resp = r; break; }
             const body = await r.text();
             log('stream HTTP ' + r.status + ': ' + body.slice(0, 80));
         } catch (e) {
+            if (streamSignal.aborted) break;
             log('stream fetch err: ' + (e.message || e));
         }
     }
-    if (!resp) { log('FAIL: /stream.bin unreachable'); return; }
+    if (!resp) {
+        try { decoder.close(); } catch (_) {}
+        log('FAIL: /stream.bin unreachable');
+        return;
+    }
     const reader = resp.body.getReader();
     let buf = new Uint8Array(0);
     let timestamp = 0;
     let gotKey = false;
     let sentCount = 0;
-    while (true) {
-        const { value, done } = await reader.read();
-        if (done) { log('stream ended'); break; }
-        const merged = new Uint8Array(buf.length + value.length);
-        merged.set(buf); merged.set(value, buf.length);
-        buf = merged;
-        while (buf.length >= 4) {
-            const len = (buf[0]<<24)|(buf[1]<<16)|(buf[2]<<8)|buf[3];
-            if (buf.length < 4 + len) break;
-            const type = buf[4];
-            const data = buf.slice(5, 4 + len);  // .slice copies the backing buffer
-            buf = buf.subarray(4 + len);
-            // type:
-            //   0 = key (IDR) -- decode normally
-            //   1 = delta
-            //   2 = key WITH RESET -- server detected an upstream drop; the
-            //       decoder's reference state may be silently stale, so
-            //       rebuild before decoding this IDR. (VideoToolbox often
-            //       renders torn frames without firing the error callback.)
-            if (type === 2) {
-                try { decoder.close(); } catch (e) {}
-                decoder = buildDecoder();
-                decoder.configure(decoderConfig);
-                needsResync = false;
-                gotKey = true;
-                log('force-restart @ key after upstream drop');
-            } else if (type === 0) {
-                gotKey = true;
-                if (needsResync) {
+    try {
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) { log('stream ended'); break; }
+            const merged = new Uint8Array(buf.length + value.length);
+            merged.set(buf); merged.set(value, buf.length);
+            buf = merged;
+            while (buf.length >= 4) {
+                const len = (buf[0]<<24)|(buf[1]<<16)|(buf[2]<<8)|buf[3];
+                if (buf.length < 4 + len) break;
+                const type = buf[4];
+                const data = buf.slice(5, 4 + len);  // .slice copies the backing buffer
+                buf = buf.subarray(4 + len);
+                if (type === 2) {
                     try { decoder.close(); } catch (e) {}
                     decoder = buildDecoder();
                     decoder.configure(decoderConfig);
                     needsResync = false;
-                    log('resynced @ key after ' + decodeErrCount + ' decode err(s)');
+                    gotKey = true;
+                    log('force-restart @ key after upstream drop');
+                } else if (type === 0) {
+                    gotKey = true;
+                    if (needsResync) {
+                        try { decoder.close(); } catch (e) {}
+                        decoder = buildDecoder();
+                        decoder.configure(decoderConfig);
+                        needsResync = false;
+                        log('resynced @ key after ' + decodeErrCount + ' decode err(s)');
+                    }
+                }
+                if (!gotKey) continue;
+                if (needsResync) continue;
+                if (decoder.state !== 'configured') {
+                    log('decoder ' + decoder.state + ' @' + sentCount + ' - rebuilding');
+                    try { decoder.close(); } catch (e) {}
+                    decoder = buildDecoder();
+                    decoder.configure(decoderConfig);
+                    needsResync = true;
+                    continue;
+                }
+                try {
+                    decoder.decode(new EncodedVideoChunk({
+                        type: (type === 0 || type === 2) ? 'key' : 'delta',
+                        timestamp: timestamp,
+                        data: data,
+                    }));
+                    timestamp += 16666;
+                    sentCount++;
+                } catch (e) {
+                    log('sync decode err @' + sentCount + ': ' + e.message);
+                    needsResync = true;
                 }
             }
-            if (!gotKey) continue;
-            if (needsResync) continue;
-            if (decoder.state !== 'configured') {
-                log('decoder ' + decoder.state + ' @' + sentCount + ' - rebuilding');
-                try { decoder.close(); } catch (e) {}
-                decoder = buildDecoder();
-                decoder.configure(decoderConfig);
-                needsResync = true;
-                continue;
+        }
+    } finally {
+        try { reader.cancel(); } catch (_) {}
+        try { decoder.close(); } catch (_) {}
+    }
+}
+
+async function runForever() {
+    while (true) {
+        if (_stealthMode) {
+            await new Promise(r => setTimeout(r, 400));
+            continue;
+        }
+        try {
+            await run();
+        } catch (e) {
+            if (e && e.name !== 'AbortError') {
+                log('stream loop err: ' + (e.message || e));
             }
-            try {
-                decoder.decode(new EncodedVideoChunk({
-                    type: (type === 0 || type === 2) ? 'key' : 'delta',
-                    timestamp: timestamp,
-                    data: data,
-                }));
-                timestamp += 16666;
-                sentCount++;
-            } catch (e) {
-                log('sync decode err @' + sentCount + ': ' + e.message);
-                needsResync = true;
-            }
+        }
+        await new Promise(r => setTimeout(r, 400));
+        if (!_stealthMode) {
+            log('reconnecting video stream...');
         }
     }
 }
-run().catch(e => log('fatal: ' + e.message));
+runForever();
